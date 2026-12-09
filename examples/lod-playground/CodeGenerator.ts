@@ -25,7 +25,7 @@ export function generateCode(settings: Settings, model: Model): string {
   const sharedFlags = getSharedFlags(levels);
 
   lines.push(...getImports(modelSettings, options), '', 'await simplifyReady();', '');
-  lines.push(`const params${options.ts ? ': SimplifyGeometryLODParams' : ''} = ${formatParams(getSimplifyParams(modelSettings, levels))};`, '');
+  lines.push(`const params${options.ts ? ': SimplifyGeometryLODParams' : ''} = ${formatParams(getSimplifyParams(modelSettings, levels, model.geometry))};`, '');
   lines.push(`const levels${options.ts ? ': SimplifyGeometryLevelParams[]' : ''} = ${formatLevels(getLevelParams(levels, sharedFlags, modelSettings))};`, '');
   lines.push(...getConstants(modelSettings, options), '');
 
@@ -39,11 +39,11 @@ export function generateCode(settings: Settings, model: Model): string {
 /**
  * Returns the parameters of `simplifyGeometryLOD` and the values that choose when each level is drawn, as JSON.
  */
-export function generateJson(settings: Settings): string {
+export function generateJson(settings: Settings, model: Model): string {
   const modelSettings = getModelSettings(settings);
   const levels = modelSettings.levels;
   const config: Record<string, unknown> = {
-    params: getSimplifyParams(modelSettings, levels),
+    params: getSimplifyParams(modelSettings, levels, model.geometry),
     levels: getLevelParams(levels, getSharedFlags(levels), modelSettings),
     thresholdMode: modelSettings.thresholdMode
   };

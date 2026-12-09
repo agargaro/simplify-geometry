@@ -1,4 +1,4 @@
-import { builtInModelNames, createDefaultSettings, createModelSettings, fovRange, instancesRange, isBuiltInModel, maxLevels, spreadRange, type BuiltInModelName, type LevelSettings, type ModelSettings, type Settings } from './Settings.js';
+import { attributeWeightRange, builtInModelNames, createDefaultSettings, createModelSettings, fovRange, instancesRange, isBuiltInModel, maxLevels, maxPoppingRange, rotationRange, spreadRange, type BuiltInModelName, type LevelSettings, type ModelSettings, type Settings } from './Settings.js';
 
 type Values = Record<string, unknown>;
 
@@ -140,6 +140,9 @@ function readModel(value: unknown, legacy: Values): ModelSettings {
   if (!isValues(value)) return model;
 
   mergeValues(model as unknown as Values, value, modelEnumValues, 'levels');
+  model.attributeWeights = readAttributeWeights(value['attributeWeights']);
+  model.rotation = clamp(model.rotation, rotationRange);
+  model.maxPopping = clamp(model.maxPopping, maxPoppingRange);
 
   const levels = value['levels'];
 
@@ -192,6 +195,23 @@ function mergeLevel(level: LevelSettings, values: Values): void {
   }
 
   level.hysteresis = Math.min(level.hysteresis, 0.95);
+}
+
+/**
+ * Keeps the weights that are numbers in the allowed range.
+ */
+function readAttributeWeights(value: unknown): Record<string, number> {
+  const weights: Record<string, number> = {};
+
+  if (!isValues(value)) return weights;
+
+  for (const name of Object.keys(value)) {
+    const weight = value[name];
+
+    if (typeof weight === 'number' && Number.isFinite(weight)) weights[name] = clamp(weight, attributeWeightRange);
+  }
+
+  return weights;
 }
 
 function clamp(value: number, range: [number, number]): number {

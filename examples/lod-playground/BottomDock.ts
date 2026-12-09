@@ -118,7 +118,7 @@ export class BottomDock {
 
   renderCode(snapshot: Snapshot): void {
     this.setCode('code', generateCode(this.settings, snapshot.model));
-    this.setCode('json', generateJson(this.settings));
+    this.setCode('json', generateJson(this.settings, snapshot.model));
   }
 
   /**

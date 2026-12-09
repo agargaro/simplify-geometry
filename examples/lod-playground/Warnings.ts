@@ -1,6 +1,6 @@
 import type { Model } from './Models.js';
 import { simplifyFlags, type LevelSettings, type ModelSettings } from './Settings.js';
-import { canUpdateVertices, getTriangles, type GeometryLOD } from './Simplification.js';
+import { canUpdateVertices, getAttributeWeights, getTriangles, type GeometryLOD } from './Simplification.js';
 
 export interface Warning {
   /** Level the warning is about, or -1 for the whole model. */
@@ -14,15 +14,19 @@ export function getSettingsWarnings(modelSettings: ModelSettings, model: Model):
   const warnings: Warning[] = model.notes.map((text) => ({ level: -1, text }));
   const levels = modelSettings.levels;
   const hasProtectSeams = modelSettings.protectNormalSeams || modelSettings.protectUvSeams;
+  const weights = getWeightsOrNull(modelSettings, model);
+  const hasWeights = weights !== null;
+  const hasSkinWeights = weights?.['skinWeight'] !== undefined;
 
   for (let i = 0; i < levels.length; i++) {
     const level = levels[i];
     const number = i + 1;
-    const ignored = getIgnoredBySloppy(level);
+    const ignored = getIgnoredBySloppy(level, hasWeights);
 
     if (level.updateVertices && !canUpdateVertices(level, modelSettings)) warnings.push({ level: number, text: 'Update vertices needs compact vertices and no sloppy: it is ignored.', field: 'Update vertices' });
     if (level.sloppy && ignored.length > 0) warnings.push({ level: number, text: `Sloppy ignores ${ignored.join(', ')}.`, field: 'Sloppy' });
     if (level.sloppy) continue;
+    if (hasSkinWeights && level.updateVertices && canUpdateVertices(level, modelSettings)) warnings.push({ level: number, text: 'Update vertices moves the weighted skin weights without normalizing them: their sum can drift from 1 and the skinning stretch.', field: 'Update vertices' });
     if (level.regularize && level.regularizeLight) warnings.push({ level: number, text: 'Regularize and regularizeLight are both enabled: use only one of them.', field: 'flag:regularizeLight' });
     if (hasProtectSeams && !level.permissive) warnings.push({ level: number, text: 'Protect seams has no effect without permissive.', field: 'flag:permissive' });
   }
@@ -53,8 +57,23 @@ export function getResultWarnings(lod: GeometryLOD, used: boolean[], modelSettin
   return warnings;
 }
 
-function getIgnoredBySloppy(level: LevelSettings): string[] {
-  return simplifyFlags.filter((flag) => level[flag]);
+function getIgnoredBySloppy(level: LevelSettings, hasWeights: boolean): string[] {
+  const ignored: string[] = simplifyFlags.filter((flag) => level[flag]);
+
+  if (hasWeights) ignored.push('the attribute weights');
+
+  return ignored;
+}
+
+/**
+ * The attribute weights simplification uses, or null when there are none or too many components: the simplification reports that error.
+ */
+function getWeightsOrNull(modelSettings: ModelSettings, model: Model): Record<string, number | number[]> | null {
+  try {
+    return getAttributeWeights(modelSettings, model.geometry);
+  } catch {
+    return null;
+  }
 }
 
 function addThresholdOrderWarnings(modelSettings: ModelSettings, levels: LevelSettings[], warnings: Warning[]): void {

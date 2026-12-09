@@ -1,7 +1,7 @@
 import { cameraHintText } from './CameraHint.js';
 import { createChoice, createElement, selectChoice } from './Controls.js';
 import { icon, type IconName } from './Icons.js';
-import { getDrawnShading } from './LODPreview.js';
+import { getDrawnShading, hasAnimation } from './LODPreview.js';
 import { modelFileAccept, readFileList, type FileSet } from './ModelFiles.js';
 import { isShadingAvailable, type Model } from './Models.js';
 import type { ModelId, PreviewLayout, Settings, ShadingMode, TransitionView } from './Settings.js';
@@ -39,6 +39,7 @@ export interface ViewportBarCallbacks {
 export interface TransportCallbacks {
   onPlay: () => void;
   onClip: (clip: number) => void;
+  onAddClips: (files: FileSet) => void;
 }
 
 export class Toolbar {
@@ -153,15 +154,19 @@ export class Toolbar {
 }
 
 /**
- * Play button and clip choice over the bottom right corner of the viewport, shown only for animated models.
+ * Play button, clip choice and the button that adds clips from another file, over the bottom right corner of the viewport, shown only for
+ * animated or skinned models.
  */
 export class Transport {
   private readonly view: ViewState;
   private readonly root = createElement('div', 'transport');
   private readonly play = createElement('button', 'icon-button play');
   private readonly clip = createElement('select', 'select');
+  private readonly addClips = createIconButton('plus', 'Add clips', descriptions.addClips);
 
   constructor(viewport: HTMLElement, view: ViewState, callbacks: TransportCallbacks) {
+    const clipsInput = createFilesInput(callbacks.onAddClips);
+
     this.view = view;
     this.play.type = 'button';
     this.play.dataset['tooltip'] = descriptions.play;
@@ -172,8 +177,13 @@ export class Transport {
     this.clip.addEventListener('change', () => {
       callbacks.onClip(Number(this.clip.value));
     });
+    clipsInput.accept = modelFileAccept;
+    clipsInput.multiple = true;
+    this.addClips.addEventListener('click', () => {
+      clipsInput.click();
+    });
     this.root.hidden = true;
-    this.root.append(this.play, this.clip);
+    this.root.append(this.play, this.clip, this.addClips, clipsInput);
     viewport.append(this.root);
     this.setPlaying(view.playing);
   }
@@ -189,7 +199,13 @@ export class Transport {
     this.clip.replaceChildren(...options);
     this.clip.value = String(isRandom ? randomClip : Math.min(Math.max(this.view.clip, 0), Math.max(names.length - 1, 0)));
     this.clip.hidden = names.length === 0;
-    this.root.hidden = names.length === 0 && model.morph === null;
+    this.play.hidden = !hasAnimation(model);
+    this.addClips.hidden = model.skin === null;
+    this.root.hidden = model.skin === null && model.morph === null;
+  }
+
+  setAddClipsDisabled(disabled: boolean): void {
+    this.addClips.disabled = disabled;
   }
 
   setPlaying(playing: boolean): void {

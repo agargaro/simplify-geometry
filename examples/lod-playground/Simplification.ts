@@ -1,6 +1,9 @@
-import { getScale, simplifyGeometry as simplifyGeometryLevel, simplifyGeometryLOD, type SimplifyGeometryLevelParams, type SimplifyGeometryLODParams, type SimplifyGeometryResult } from '@three.ez/simplify-geometry';
+import { getScale, simplifyGeometry as simplifyGeometryLevel, simplifyGeometryLOD, type AttributeWeights, type SimplifyGeometryLevelParams, type SimplifyGeometryLODParams, type SimplifyGeometryResult } from '@three.ez/simplify-geometry';
 import type { BufferGeometry } from 'three';
-import { simplifyFlags, type LevelSettings, type ModelSettings, type SimplifyFlag } from './Settings.js';
+import { simplifyFlags, unweightedAttributes, type LevelSettings, type ModelSettings, type SimplifyFlag } from './Settings.js';
+
+/** meshoptimizer packs at most this many attribute components per vertex. */
+const maxAttributeComponents = 32;
 
 export interface GeometryLOD {
   levels: SimplifyGeometryResult[];
@@ -15,8 +18,8 @@ export interface GeometryLOD {
 /**
  * Returns the parameters shared by every level. Flags enabled on every level are set here once.
  */
-export function getSimplifyParams(modelSettings: ModelSettings, levels: LevelSettings[]): SimplifyGeometryLODParams {
-  const params = getBaseParams(modelSettings);
+export function getSimplifyParams(modelSettings: ModelSettings, levels: LevelSettings[], geometry: BufferGeometry): SimplifyGeometryLODParams {
+  const params = getBaseParams(modelSettings, geometry);
 
   for (const flag of getSharedFlags(levels)) params[flag] = true;
 
@@ -57,7 +60,7 @@ export function canUpdateVertices(level: LevelSettings, modelSettings: ModelSett
 
 export function simplifyGeometry(source: BufferGeometry, levels: LevelSettings[], modelSettings: ModelSettings): GeometryLOD {
   const start = performance.now();
-  const results = simplifyGeometryLOD(source, getLevelParams(levels, [], modelSettings), getBaseParams(modelSettings));
+  const results = simplifyGeometryLOD(source, getLevelParams(levels, [], modelSettings), getBaseParams(modelSettings, source));
   const time = performance.now() - start;
   const geometry = results[0].geometry;
   const extent = getScale(geometry.getAttribute('position').array as Float32Array);
@@ -83,7 +86,7 @@ export function simplifyLevel(source: BufferGeometry, level: LevelSettings, mode
   const sharedSettings: ModelSettings = { ...modelSettings, vertices: 'shared' };
   const levelParams = getLevelParams([level], [], sharedSettings)[0];
 
-  return simplifyGeometryLevel(source, { ...getBaseParams(sharedSettings), ...levelParams, vertices: 'shared' });
+  return simplifyGeometryLevel(source, { ...getBaseParams(sharedSettings, source), ...levelParams, vertices: 'shared' });
 }
 
 export function disposeLOD(lod: GeometryLOD, source: BufferGeometry): void {
@@ -100,12 +103,45 @@ export function getVertices(geometry: BufferGeometry): number {
   return geometry.getAttribute('position').count;
 }
 
-function getBaseParams(modelSettings: ModelSettings): SimplifyGeometryLODParams {
+/**
+ * Returns the positive weights of the attributes that `geometry` has and that can be weighted, or null when there is none.
+ * @throws {RangeError} When the weighted attributes have more components than meshoptimizer accepts.
+ */
+export function getAttributeWeights(modelSettings: ModelSettings, geometry: BufferGeometry): AttributeWeights | null {
+  const weights: AttributeWeights = {};
+  let components = 0;
+
+  for (const name of Object.keys(modelSettings.attributeWeights)) {
+    const weight = modelSettings.attributeWeights[name];
+
+    if (!(weight > 0) || unweightedAttributes.includes(name) || !geometry.hasAttribute(name)) continue;
+
+    weights[name] = weight;
+    components += geometry.getAttribute(name).itemSize;
+  }
+
+  if (components > maxAttributeComponents) {
+    throw new RangeError(`The weighted attributes have ${components} components: meshoptimizer accepts at most ${maxAttributeComponents}. Set the weight of some attributes to 0.`);
+  }
+
+  return components === 0 ? null : weights;
+}
+
+/**
+ * Names of the attributes of `geometry` that can be weighted.
+ */
+export function getWeightableAttributes(geometry: BufferGeometry): string[] {
+  return Object.keys(geometry.attributes).filter((name) => !unweightedAttributes.includes(name));
+}
+
+function getBaseParams(modelSettings: ModelSettings, geometry: BufferGeometry): SimplifyGeometryLODParams {
   const params: SimplifyGeometryLODParams = { vertices: modelSettings.vertices };
   const protectSeams = getProtectSeams(modelSettings);
+  const attributes = getAttributeWeights(modelSettings, geometry);
 
   if (modelSettings.errorAbsolute) params.errorAbsolute = true;
   if (protectSeams.length > 0) params.protectSeams = protectSeams;
+  if (attributes !== null) params.attributes = attributes;
 
   return params;
 }

@@ -9,7 +9,9 @@ import {
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  type Object3D,
   type PerspectiveCamera,
+  Quaternion,
   RepeatWrapping,
   type Scene,
   SRGBColorSpace,
@@ -59,6 +61,8 @@ export interface PreviewTransition {
   center: Vector3;
 }
 
+type InstanceTransform = Pick<Object3D, 'position' | 'quaternion' | 'scale'>;
+
 export const levelColors = ['#9aa3ad', '#4fd1a5', '#b78cff', '#e86fd0', '#a8d65a', '#3cc8d8', '#f59a7a', '#2fae8f', '#d3a6ff'];
 
 const dimColor = new Color('#2c2f35');
@@ -84,6 +88,14 @@ const transitionPitch = 0.03;
 /** Time each level of a switch stays on screen in the Flip view, in milliseconds. */
 const flipPeriod = 600;
 const transitionSeed = 1000;
+const upAxis = new Vector3(0, 1, 0);
+
+/**
+ * Whether the model plays an animation: baked clips or a morph animation.
+ */
+export function hasAnimation(model: Model): boolean {
+  return (model.skin !== null && model.skin.bake.clipCount > 0) || model.morph !== null;
+}
 
 /**
  * Returns the shading drawn for the model: `shading`, or clay when the model does not support it.
@@ -106,6 +118,9 @@ export class LODPreview {
   private environment: Texture | null = null;
   private grid = createGrid(gridDivisions[0]);
   private readonly morphTarget = new Mesh();
+  /** Turn of the model around the vertical axis, and the center of its bounding sphere after it. */
+  private readonly rotation = new Quaternion();
+  private readonly center = new Vector3();
   private meshes: InstancedMesh2[] = [];
   private input: PreviewInput | null = null;
   private levelMap: number[] = [];
@@ -130,7 +145,7 @@ export class LODPreview {
   }
 
   get isAnimated(): boolean {
-    return this.input !== null && (this.input.model.skin !== null || this.input.model.morph !== null);
+    return this.input !== null && hasAnimation(this.input.model);
   }
 
   build(input: PreviewInput): void {
@@ -145,6 +160,8 @@ export class LODPreview {
     this.isClay = this.material === this.clayMaterial || this.material === this.wireframeMaterial;
     this.scene.environment = input.settings.environment && this.material === input.model.material ? this.environment : null;
     this.setMaterialShading(input.settings.flatShading || input.model.morph !== null);
+    this.rotation.setFromAxisAngle(upAxis, (getModelSettings(input.settings).rotation * Math.PI) / 180);
+    this.center.copy(input.lod.levels[0].geometry.boundingSphere!.center).applyQuaternion(this.rotation);
 
     if (input.settings.layout === 'levels') this.buildLevelsLayout(input);
     else if (input.settings.layout === 'transitions') this.buildTransitionsLayout(input);
@@ -301,7 +318,7 @@ export class LODPreview {
     }
 
     mesh.addInstances(count, (instance, id) => {
-      instance.position.set(positions[id * 2] - center.x, 0, positions[id * 2 + 1] - center.z);
+      this.placeInstance(instance, positions[id * 2], positions[id * 2 + 1], 1);
     });
 
     this.setupInstances(mesh, count, -1);
@@ -327,7 +344,7 @@ export class LODPreview {
       const mesh = this.createMesh(geometries[level], 1, false);
 
       mesh.addInstances(1, (instance) => {
-        instance.position.set(getColumnX(level, count, spacing) - center.x, 0, -center.z);
+        this.placeInstance(instance, getColumnX(level, count, spacing), 0, 1);
       });
 
       this.setupInstances(mesh, 1, level);
@@ -383,22 +400,30 @@ export class LODPreview {
     const scale = size / (2 * input.lod.radius);
     const centerY = center.y * scale;
 
-    this.addTransitionLevel(input.geometries[transition.from], transition.from, x - offset - center.x * scale, -center.z * scale, scale, index);
-    this.addTransitionLevel(input.geometries[transition.to], transition.to, x + offset - center.x * scale, -center.z * scale, scale, index);
+    this.addTransitionLevel(input.geometries[transition.from], transition.from, x - offset, scale, index);
+    this.addTransitionLevel(input.geometries[transition.to], transition.to, x + offset, scale, index);
     transition.center.set(x, centerY, 0);
     transition.anchor.set(x, centerY + size / 2, 0);
   }
 
-  private addTransitionLevel(geometry: BufferGeometry, level: number, x: number, z: number, scale: number, index: number): void {
+  private addTransitionLevel(geometry: BufferGeometry, level: number, x: number, scale: number, index: number): void {
     const mesh = this.createMesh(geometry, 1, false);
 
     mesh.addInstances(1, (instance) => {
-      instance.position.set(x, 0, z);
-      instance.scale.setScalar(scale);
+      this.placeInstance(instance, x, 0, scale);
     });
 
     this.setupInstances(mesh, 1, level, transitionSeed + index);
     this.meshes.push(mesh);
+  }
+
+  /**
+   * Turns the instance with the model rotation and places the center of its bounding sphere above (`x`, `z`), scaled by `scale`.
+   */
+  private placeInstance(instance: InstanceTransform, x: number, z: number, scale: number): void {
+    instance.position.set(x - this.center.x * scale, 0, z - this.center.z * scale);
+    instance.quaternion.copy(this.rotation);
+    instance.scale.setScalar(scale);
   }
 
   /**
@@ -420,7 +445,8 @@ export class LODPreview {
     if (skin !== null) {
       mesh.initSkeleton(skin.skeleton, true, skin.bindMatrix);
       mesh.bindMode = skin.bindMode;
-      mesh.setAnimationBake(skin.bake);
+
+      if (skin.bake.clipCount > 0) mesh.setAnimationBake(skin.bake);
     }
 
     return mesh;
@@ -477,7 +503,7 @@ export class LODPreview {
     for (const mesh of this.meshes) {
       const offset = mesh.userData['offset'] as number;
 
-      if (skin !== null) {
+      if (skin !== null && skin.bake.clipCount > 0) {
         const clipCount = skin.bake.clipCount;
         const fixedClip = Math.min(this.clip, clipCount - 1);
 

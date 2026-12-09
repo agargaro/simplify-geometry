@@ -1,12 +1,12 @@
 import { SkeletalAnimationBake } from '@three.ez/instanced-mesh';
 import {
+  AnimationClip,
   BufferAttribute,
   InterpolateLinear,
   LinearInterpolant,
   Matrix3,
   MeshStandardMaterial,
   PropertyBinding,
-  type AnimationClip,
   type BindMode,
   type BufferGeometry,
   type InterleavedBufferAttribute,
@@ -34,9 +34,21 @@ export interface SkinData {
   skeleton: Skeleton;
   bindMatrix: Matrix4;
   bindMode: BindMode;
+  /** Scene that holds the bones: clips bind their tracks to its nodes by name. */
+  root: Object3D;
+  /** Clips baked so far: empty when the model is shown in its bind pose until clips are added from another file. */
   bake: SkeletalAnimationBake;
   clipNames: string[];
   influences: number;
+}
+
+/**
+ * A model file read and parsed, before it becomes a model or gives its clips to one.
+ */
+export interface OpenedFile {
+  source: SourceFile;
+  asset: ModelFile;
+  notes: string[];
 }
 
 export interface MorphData {
@@ -64,12 +76,21 @@ export interface Model {
 }
 
 type AnyAttribute = BufferAttribute | InterleavedBufferAttribute;
+
+interface BoneNames {
+  exact: Map<string, string>;
+  normalized: Map<string, string>;
+}
 /** The scene and the clips of a loaded file. */
 type Asset = Pick<ModelFile, 'scene' | 'animations'>;
 
 const bakeFramesPerSecond = 30;
 const horseHeight = 2;
 const maxLabelLength = 18;
+/** Rest offsets shorter than this are treated as zero when scaling position tracks. */
+const minOffset = 1e-6;
+const maxListedNames = 8;
+const bindPoseNote = 'The skinned mesh has no clip: it is shown in its bind pose. Add clips from an animation file with the + button next to the clip list.';
 const decodersUrl = 'https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/libs/';
 
 const modelUrls: Record<BuiltInModelName, string> = {
@@ -150,16 +171,31 @@ export async function loadModel(name: BuiltInModelName): Promise<Model> {
 }
 
 /**
- * Loads a model file (GLB, glTF, FBX, Collada, OBJ, STL or PLY), reading the resources it references from `files`. Skinned meshes win over the others; several meshes are merged into one
- * geometry when they share their attributes (and, when skinned, their skeleton and bind matrix). Every change made to fit the playground is
- * listed in `notes`.
+ * Reads and parses a model file (GLB, glTF, FBX, Collada, OBJ, STL or PLY), with the resources it references from `files`.
  */
-export async function loadModelFile(source: SourceFile, files: FileSet): Promise<Model> {
+export async function readModelFile(source: SourceFile, files: FileSet): Promise<OpenedFile> {
   const notes: string[] = [];
   const asset = await parseModelFile(source, files, createGltfLoader, notes);
+
+  return { source, asset, notes };
+}
+
+/**
+ * Whether a file holds only clips, like the animations exported without skin: no mesh and at least one clip.
+ */
+export function isClipsFile(file: OpenedFile): boolean {
+  return collectMeshes(file.asset.scene).length === 0 && file.asset.animations.length > 0;
+}
+
+/**
+ * Creates a model from an opened file. Skinned meshes win over the others; several meshes are merged into one geometry when they share
+ * their attributes (and, when skinned, their skeleton and bind matrix). Every change made to fit the playground is listed in `notes`.
+ */
+export function createFileModel(file: OpenedFile): Model {
+  const { asset, notes } = file;
   const meshes = findMeshes(asset.scene);
   const skinned = meshes.filter(isSkinnedMesh);
-  const label = getFileLabel(source.file.name);
+  const label = getFileLabel(file.source.file.name);
 
   asset.scene.updateMatrixWorld(true);
 
@@ -315,38 +351,185 @@ function remapSkinIndex(geometry: BufferGeometry, skeleton: Skeleton, target: Sk
   return geometry;
 }
 
-function createSkinData(asset: Asset, mesh: SkinnedMesh, geometry: BufferGeometry, notes: string[]): SkinData | null {
-  const bake = new SkeletalAnimationBake(mesh.skeleton);
-  const clipNames: string[] = [];
-
-  for (const clip of asset.animations) {
-    if (!(clip.duration > 0) || clip.tracks.length === 0) {
-      notes.push(`The clip "${clip.name}" is empty and is skipped.`);
-      continue;
-    }
-
-    try {
-      bake.addClip(asset.scene, clip, bakeFramesPerSecond);
-      clipNames.push(formatClipName(clip.name));
-    } catch {
-      notes.push(`The clip "${clip.name}" could not be baked and is skipped.`);
-    }
-  }
-
-  if (clipNames.length === 0) {
-    notes.push('The skinned mesh has no clip to bake: it is shown in its bind pose.');
-
-    return null;
-  }
-
-  return {
+function createSkinData(asset: Asset, mesh: SkinnedMesh, geometry: BufferGeometry, notes: string[]): SkinData {
+  const skin: SkinData = {
     skeleton: mesh.skeleton,
     bindMatrix: mesh.bindMatrix.clone(),
     bindMode: mesh.bindMode,
-    bake,
-    clipNames,
+    root: asset.scene,
+    bake: new SkeletalAnimationBake(mesh.skeleton),
+    clipNames: [],
     influences: countInfluences(geometry)
   };
+
+  for (const clip of asset.animations) bakeClip(skin, clip, formatClipName(clip.name), notes);
+
+  if (skin.clipNames.length === 0) notes.push(bindPoseNote);
+
+  return skin;
+}
+
+/**
+ * Bakes `clip` into the skin with `name`, shown in the clip list. Returns whether it was added.
+ */
+function bakeClip(skin: SkinData, clip: AnimationClip, name: string, notes: string[]): boolean {
+  if (!(clip.duration > 0) || clip.tracks.length === 0) {
+    notes.push(`The clip "${name}" is empty and is skipped.`);
+
+    return false;
+  }
+
+  try {
+    skin.bake.addClip(skin.root, clip, bakeFramesPerSecond);
+    skin.clipNames.push(name);
+
+    return true;
+  } catch {
+    notes.push(`The clip "${name}" could not be baked and is skipped.`);
+
+    return false;
+  }
+}
+
+/**
+ * Adds the clips of an opened file to a skinned model. Tracks bind to the bones by name, ignoring case, namespaces and the `mixamorig`
+ * prefix; tracks of other nodes are dropped. Position tracks are scaled by the ratio between the rest offset of the bone in the model and in
+ * the file, so that clips exported in another unit (centimeters) fit. The bones keep their rest rotation: clips made for a skeleton with
+ * other rest rotations need retargeting first. Every change is added to the notes of the model. Returns the number of clips added.
+ */
+export function addFileClips(model: Model, file: OpenedFile): number {
+  const skin = model.skin;
+  const fileName = file.source.file.name;
+
+  if (skin === null) throw new Error(`"${model.label}" has no skin (skinIndex and skinWeight attributes): clips can be added only to a skinned model.`);
+  if (file.asset.animations.length === 0) throw new Error(`"${fileName}" has no clip.`);
+
+  const bones = createBoneNames(skin.skeleton);
+  const unmatched = new Set<string>();
+  const notes: string[] = [];
+  let added = 0;
+
+  file.asset.scene.updateMatrixWorld(true);
+
+  for (const clip of file.asset.animations) {
+    const bound = bindClip(clip, file.asset.scene, skin.root, bones, unmatched);
+    const name = getUniqueClipName(skin, clip.name || fileName);
+
+    if (bound === null) notes.push(`The clip "${clip.name}" of "${fileName}" animates none of the bones of the model and is skipped.`);
+    else if (bakeClip(skin, bound, name, notes)) added++;
+  }
+
+  if (unmatched.size > 0) notes.push(`"${fileName}" animates nodes that are not bones of the model, ignored: ${formatNames([...unmatched])}.`);
+  if (added === 0) throw new Error(`No clip of "${fileName}" could be added. ${[...file.notes, ...notes].join(' ')}`);
+
+  removeNote(model.notes, bindPoseNote);
+  model.notes.push(`${added} clip${added === 1 ? '' : 's'} added from "${fileName}".`, ...file.notes, ...notes);
+  model.resourceUrls.push(...file.asset.urls);
+
+  return added;
+}
+
+function removeNote(notes: string[], note: string): void {
+  const index = notes.indexOf(note);
+
+  if (index !== -1) notes.splice(index, 1);
+}
+
+/**
+ * Maps the names of the bones, as they are and normalized, to the names of the bones. The first bone wins when normalized names collide.
+ */
+function createBoneNames(skeleton: Skeleton): BoneNames {
+  const names: BoneNames = { exact: new Map(), normalized: new Map() };
+
+  for (const bone of skeleton.bones) {
+    const key = normalizeBoneName(bone.name);
+
+    names.exact.set(bone.name, bone.name);
+
+    if (!names.normalized.has(key)) names.normalized.set(key, bone.name);
+  }
+
+  return names;
+}
+
+/**
+ * Lowercase name without namespaces (`Armature|`, `rig:`), the Mixamo prefix and separators, so that `mixamorig:LeftArm`, `mixamorigLeftArm`
+ * and `left_arm` match.
+ */
+function normalizeBoneName(name: string): string {
+  return name.toLowerCase().replace(/^.*[|:]/, '').replace(/^mixamorig\d*/, '').replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Returns a copy of `clip` whose tracks target the bones of the model, or null when no track does. `source` is the scene of the file, where
+ * the rest offsets of the animated nodes are read; the names of the nodes that are not bones of the model are added to `unmatched`.
+ */
+function bindClip(clip: AnimationClip, source: Object3D, root: Object3D, bones: BoneNames, unmatched: Set<string>): AnimationClip | null {
+  const tracks: KeyframeTrack[] = [];
+
+  for (const track of clip.tracks) {
+    const parsed = PropertyBinding.parseTrackName(track.name);
+    const nodeName = parsed.nodeName;
+    const bone = bones.exact.get(nodeName) ?? bones.normalized.get(normalizeBoneName(nodeName));
+
+    if (bone === undefined) {
+      unmatched.add(nodeName);
+      continue;
+    }
+
+    const bound = track.clone();
+
+    bound.name = `${bone}.${parsed.propertyName}`;
+
+    if (parsed.propertyName === 'position') scaleTrack(bound, getOffsetScale(source, nodeName, root, bone));
+
+    tracks.push(bound);
+  }
+
+  if (tracks.length === 0) return null;
+
+  return new AnimationClip(clip.name, clip.duration, tracks, clip.blendMode);
+}
+
+/**
+ * Ratio between the rest offset of a bone in the model and of the node that animates it in the file: 1 when either is zero.
+ */
+function getOffsetScale(source: Object3D, nodeName: string, root: Object3D, boneName: string): number {
+  const node = PropertyBinding.findNode(source, nodeName) as Object3D | null;
+  const bone = PropertyBinding.findNode(root, boneName) as Object3D | null;
+  const sourceLength = node?.position.length() ?? 0;
+  const targetLength = bone?.position.length() ?? 0;
+
+  return sourceLength > minOffset && targetLength > minOffset ? targetLength / sourceLength : 1;
+}
+
+function scaleTrack(track: KeyframeTrack, scale: number): void {
+  if (scale === 1) return;
+
+  const values = track.values;
+
+  for (let i = 0; i < values.length; i++) values[i] *= scale;
+}
+
+/**
+ * Formats `name` as the clip list shows it, with a number when another clip already has that name.
+ */
+function getUniqueClipName(skin: SkinData, name: string): string {
+  const formatted = formatClipName(name);
+
+  if (!skin.clipNames.includes(formatted)) return formatted;
+
+  let index = 2;
+
+  while (skin.clipNames.includes(`${formatted} ${index}`)) index++;
+
+  return `${formatted} ${index}`;
+}
+
+function formatNames(names: string[]): string {
+  const shown = names.slice(0, maxListedNames).map((name) => `"${name}"`).join(', ');
+
+  return names.length > maxListedNames ? `${shown} and ${names.length - maxListedNames} more` : shown;
 }
 
 function createMorphData(asset: Asset, geometry: BufferGeometry, notes: string[]): MorphData | null {
@@ -520,13 +703,19 @@ function scaleAttribute(attribute: BufferAttribute, scale: number, offsetY: numb
 }
 
 function findMeshes(root: Object3D): Mesh[] {
+  const meshes = collectMeshes(root);
+
+  if (meshes.length === 0) throw new Error('The file has no mesh. If it holds only clips, show a skinned model and add them with the + button next to its clip list.');
+
+  return meshes;
+}
+
+function collectMeshes(root: Object3D): Mesh[] {
   const meshes: Mesh[] = [];
 
   root.traverse((object) => {
     if ((object as { isMesh?: boolean }).isMesh === true) meshes.push(object as Mesh);
   });
-
-  if (meshes.length === 0) throw new Error('The file has no mesh.');
 
   return meshes;
 }
