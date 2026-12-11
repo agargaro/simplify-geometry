@@ -2,21 +2,37 @@ import { createChoice, createElement, createFlag, createNumberField, createSecti
 import { formatCount, formatDecimal, formatPercent } from './Format.js';
 import { levelColors } from './LODPreview.js';
 import type { Model } from './Models.js';
-import { fovRange, getLevels, getModelSettings, instancesRange, simplifyFlags, spreadRange, type LevelSettings, type Settings, type ThresholdMode, type VerticesMode } from './Settings.js';
-import { canUpdateVertices, getTriangles, getVertices } from './Simplification.js';
+import { attributeWeightRange, fovRange, getLevels, getModelSettings, instancesRange, maxPoppingRange, pixelErrorRange, rotationRange, simplifyFlags, spreadRange, type LevelSettings, type Settings, type ThresholdMode, type VerticesMode } from './Settings.js';
+import { canUpdateVertices, getTriangles, getVertices, getWeightableAttributes } from './Simplification.js';
 import type { Snapshot, ViewState } from './State.js';
 import { descriptions, flagDescriptions } from './Tooltips.js';
 
 const highlightDuration = 1600;
+const attributeWeightHints: Partial<Record<string, string>> = {
+  normal: 'Keeps the shading: vertices where the normals bend stay longer. Around 0.5 to 1 is typical.',
+  uv: 'Keeps the texture mapping: vertices where the UVs change fast stay longer. Around 1 is typical; scale it with the texture size.',
+  color: 'Keeps the vertex colors: vertices where the colors change stay longer.',
+  tangent: 'Keeps the tangents of normal mapping.',
+  skinWeight: 'Keeps the skinning: vertices where the bone influences change, like elbows and knees, stay longer, so the level bends like the source. Useful for animated characters.'
+};
 const highlightKeyframes: Keyframe[] = [
   { backgroundColor: 'rgba(230, 180, 80, 0.22)', boxShadow: '0 0 0 1px rgba(230, 180, 80, 0.8)' },
   { backgroundColor: 'rgba(230, 180, 80, 0)', boxShadow: '0 0 0 1px rgba(230, 180, 80, 0)' }
 ];
 
+export interface PoppingActions {
+  onMeasure: () => void;
+  onTune: () => void;
+}
+
 /**
  * Edits the settings: the selected level and the simplification in the inspector, the switch and the scene under the levels list.
  */
 export class Inspector {
+  /** Measure and Auto-tune of the popping, set by the page. */
+  poppingActions: PoppingActions | null = null;
+  private poppingReport: { model: Model; lines: string[] } | null = null;
+  private poppingBusy = false;
   private readonly container: HTMLElement;
   private readonly globalContainer: HTMLElement;
   private readonly settings: Settings;
@@ -54,7 +70,9 @@ export class Inspector {
     else this.renderLevel(levels[selected - 1], selected);
 
     this.renderSwitch(this.container);
+    this.renderPopping(model);
     this.renderShared();
+    this.renderAttributeWeights(model);
     this.renderScene(this.globalContainer);
     this.container.scrollTop = scrollTop;
     this.globalContainer.scrollTop = globalScrollTop;
@@ -246,7 +264,7 @@ export class Inspector {
     if (settings.thresholdMode !== 'pixelError') return;
 
     createNumberField(body, {
-      label: 'Max error (px)', tooltip: descriptions.pixelError, value: settings.pixelError, min: 0.1, max: 16, step: 0.05, increment: 0.05, onInput: (value) => {
+      label: 'Max error (px)', tooltip: descriptions.pixelError, value: settings.pixelError, min: pixelErrorRange[0], max: pixelErrorRange[1], step: 0.05, increment: 0.05, onInput: (value) => {
         settings.pixelError = value;
         this.onChange();
       }
@@ -291,10 +309,97 @@ export class Inspector {
     });
   }
 
+  /**
+   * Shows the result of the last popping measure or Auto-tune of `model`, kept until the model changes.
+   */
+  setPoppingReport(model: Model, lines: string[]): void {
+    this.poppingReport = { model, lines };
+
+    if (this.model === model) this.render(model);
+  }
+
+  /**
+   * Disables the popping buttons while a measure or Auto-tune runs.
+   */
+  setPoppingBusy(busy: boolean): void {
+    this.poppingBusy = busy;
+
+    for (const button of this.container.querySelectorAll<HTMLButtonElement>('.popping-actions button')) button.disabled = busy;
+  }
+
+  /**
+   * In Auto switching, shows the popping budget, the buttons that measure the popping of the switches and tune the levels to it, and
+   * their last result.
+   */
+  private renderPopping(model: Model): void {
+    const settings = getModelSettings(this.settings);
+
+    if (settings.thresholdMode !== 'pixelError') return;
+
+    const body = createSection(this.container, 'Popping', descriptions.popping);
+    const actions = createElement('div', 'popping-actions');
+    const report = this.poppingReport;
+
+    createNumberField(body, {
+      label: 'Max popping (px)', tooltip: descriptions.maxPopping, value: settings.maxPopping, min: maxPoppingRange[0], max: maxPoppingRange[1], step: 0.05, increment: 0.1, onInput: (value) => {
+        settings.maxPopping = value;
+        this.onChange();
+      }
+    });
+    actions.append(
+      createActionButton('Measure', descriptions.measurePopping, this.poppingBusy, () => this.poppingActions?.onMeasure()),
+      createActionButton('Auto-tune', descriptions.autoTune, this.poppingBusy, () => this.poppingActions?.onTune())
+    );
+    body.append(actions);
+
+    if (report === null || report.model !== model) return;
+
+    const list = createElement('ul', 'popping-report');
+
+    for (const line of report.lines) {
+      const item = createElement('li');
+
+      item.textContent = line;
+      list.append(item);
+    }
+
+    body.append(list);
+  }
+
+  /**
+   * Shows a weight for every attribute of the model that the simplification can preserve besides the position.
+   */
+  private renderAttributeWeights(model: Model): void {
+    const names = getWeightableAttributes(model.geometry);
+
+    if (names.length === 0) return;
+
+    const body = createSection(this.container, 'Attribute weights (all levels)', descriptions.attributeWeights);
+    const weights = getModelSettings(this.settings).attributeWeights;
+
+    for (const name of names) {
+      const itemSize = model.geometry.getAttribute(name).itemSize;
+
+      createNumberField(body, {
+        label: name, tooltip: getAttributeWeightTooltip(name, itemSize), value: weights[name] ?? 0, min: attributeWeightRange[0], max: attributeWeightRange[1], step: 0.01, increment: 0.1, onInput: (value) => {
+          weights[name] = value;
+          this.onChange();
+        }
+      });
+    }
+  }
+
   private renderScene(parent: HTMLElement): void {
     const body = createSection(parent, 'Preview scene');
     const settings = this.settings;
+    const modelSettings = getModelSettings(settings);
 
+    createNumberField(body, {
+      label: 'Turn model (°)', tooltip: descriptions.rotation, value: modelSettings.rotation, min: rotationRange[0], max: rotationRange[1], step: 1, increment: 90, onInput: (value) => {
+        modelSettings.rotation = value;
+        this.onChange();
+      }
+    });
     createNumberField(body, {
       label: 'Instances', tooltip: descriptions.instances, value: settings.instances, min: instancesRange[0], max: instancesRange[1], step: 50, increment: 100, onInput: (value) => {
         settings.instances = clampCount(value, instancesRange);
@@ -320,6 +425,24 @@ export class Inspector {
       }
     });
   }
+}
+
+function createActionButton(label: string, tooltip: string, disabled: boolean, onClick: () => void): HTMLButtonElement {
+  const button = createElement('button', 'chip');
+
+  button.type = 'button';
+  button.textContent = label;
+  button.dataset['tooltip'] = tooltip;
+  button.disabled = disabled;
+  button.addEventListener('click', onClick);
+
+  return button;
+}
+
+function getAttributeWeightTooltip(name: string, itemSize: number): string {
+  const hint = attributeWeightHints[name] ?? 'Weight of this attribute: higher keeps vertices where its values change, at the cost of fewer removed triangles.';
+
+  return `${hint} ${itemSize} component${itemSize === 1 ? '' : 's'}. 0 ignores it.`;
 }
 
 /**

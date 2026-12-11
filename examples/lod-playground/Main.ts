@@ -1,7 +1,8 @@
 import { prepareInstancedRenderer } from '@three.ez/instanced-mesh';
 import { simplifyReady } from '@three.ez/simplify-geometry';
-import { AmbientLight, type BufferGeometry, Color, DirectionalLight, PerspectiveCamera, PMREMGenerator, Scene, WebGLRenderer } from 'three';
+import { AmbientLight, type BufferGeometry, Color, DirectionalLight, PerspectiveCamera, PMREMGenerator, Scene, type Texture, WebGLRenderer } from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { getPoppingTransitions, measurePopping, tuneLevels, type TuneResult } from './AutoTune.js';
 import { BottomDock } from './BottomDock.js';
 import { CameraHint } from './CameraHint.js';
 import { computeDefaultLevels, computeNextLevel } from './DefaultLevels.js';
@@ -16,7 +17,8 @@ import { LevelsPanel } from './LevelsPanel.js';
 import { LODPreview } from './LODPreview.js';
 import { modelFileList, readDataTransfer, type FileSet } from './ModelFiles.js';
 import { pickModels } from './ModelPicker.js';
-import { disposeModel, initModelLoaders, loadModel, loadModelFile, type Model } from './Models.js';
+import { PoppingMeter } from './PoppingMeter.js';
+import { addFileClips, createFileModel, disposeModel, initModelLoaders, isClipsFile, loadModel, readModelFile, type Model, type OpenedFile } from './Models.js';
 import { builtInModelNames, createDefaultSettings, createModelSettings, getLevels, getModelSettings, isBuiltInModel, maxLevels, modelLabels, type ModelId, type ModelSettings, type Settings, type ThresholdMode } from './Settings.js';
 import { importSettings, readInitialSettings, readRemovedModels, saveRemovedModels, saveSettings } from './SettingsIO.js';
 import { disposeLOD, getTriangles, simplifyGeometry, type GeometryLOD } from './Simplification.js';
@@ -72,11 +74,14 @@ const preview = new LODPreview(scene);
 const cameraHint = new CameraHint(viewport);
 const transitionLabels = new TransitionLabels(viewport, focusTransition);
 const gpuTimer = new GpuTimer(renderer);
+const poppingMeter = new PoppingMeter(renderer);
 const frameRate = new FrameRate();
+
+const environment = new PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
 
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 initModelLoaders(renderer);
-preview.setEnvironment(new PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture);
+preview.setEnvironment(environment);
 viewport.append(renderer.domElement);
 scene.background = new Color('#121316');
 scene.add(new AmbientLight('white', 0.9), camera);
@@ -89,11 +94,13 @@ controls.onChange = requestRender;
 
 const toolbar = new Toolbar(getElement('toolbar'), settings, { onModel: (id) => void selectModel(id), onRemoveModel: (id) => void removeModel(id), onRestoreModels: restoreModels, onOpenFiles: (files) => void openModelFiles(files), onImport, onUndo: undo, onRedo: redo, onReset });
 const viewportBar = new ViewportBar(getElement('viewport-bar'), settings, view, { onChange: scheduleUpdate, onHighlight: updateHighlight, onResetCamera: resetCamera, onCameraHint: toggleCameraHint });
-const transport = new Transport(viewport, view, { onPlay: togglePlay, onClip: selectClip });
+const transport = new Transport(viewport, view, { onPlay: togglePlay, onClip: selectClip, onAddClips: (files) => void addClipFiles(files) });
 const levelsPanel = new LevelsPanel(getElement('levels-dock'), settings, view, { onSelect: selectLevel, onHover: hoverLevel, onAdd: addLevel, onRemove: removeLevel, onMeasure: () => void measureBuildTime() });
 const dock = new BottomDock(getElement('bottom-dock'), settings, view, { onSelect: selectLevel, onHover: hoverLevel, onWarning: showWarning, onLanguage });
 const inspector = new Inspector(getElement('inspector'), levelsPanel.settingsContainer, settings, view, scheduleUpdate);
 const levelNav = new LevelNav(document.querySelector<HTMLElement>('.inspector .dock-header')!, selectLevel);
+
+inspector.poppingActions = { onMeasure: () => void runPoppingTask(measureCurrentPopping), onTune: () => void runPoppingTask(autoTune) };
 
 cameraHint.onVisibility = (visible) => {
   viewportBar.setCameraHint(visible);
@@ -192,7 +199,8 @@ async function selectFirstModel(): Promise<void> {
 
 /**
  * Opens the models of `files` in their own tabs, one after the other, and shows the first one that loads. When a folder holds several
- * models, a dialog asks which ones to open. The files that fail are listed in one error.
+ * models, a dialog asks which ones to open. Files that hold only clips are added to the shown model when it is skinned. The files that
+ * fail are listed in one error.
  */
 async function openModelFiles(files: FileSet): Promise<void> {
   if (files.models.length === 0) {
@@ -204,7 +212,9 @@ async function openModelFiles(files: FileSet): Promise<void> {
   const chosen = files.fromFolder && files.models.length > 1 ? await pickModels(files.models) : files.models;
   const count = chosen.length;
   const failures: string[] = [];
+  const shown = app.classList.contains('is-empty') ? undefined : models.get(settings.model);
   let first: Model | null = null;
+  let clipsAdded = false;
 
   for (let i = 0; i < count; i++) {
     const source = chosen[i];
@@ -212,7 +222,16 @@ async function openModelFiles(files: FileSet): Promise<void> {
     const onError = (error: unknown): void => {
       failures.push(`${source.path}: ${getErrorMessage(error)}`);
     };
-    const model = await loadWithStatus(`Loading ${source.file.name}${progress}…`, async () => loadModelFile(source, files), onError);
+    const opened = await loadWithStatus(`Loading ${source.file.name}${progress}…`, async () => readModelFile(source, files), onError);
+
+    if (opened === null) continue;
+
+    if (shown?.skin != null && isClipsFile(opened)) {
+      clipsAdded = tryAddClips(shown, opened, onError) || clipsAdded;
+      continue;
+    }
+
+    const model = tryCreateModel(opened, onError);
 
     if (model === null) continue;
 
@@ -223,8 +242,72 @@ async function openModelFiles(files: FileSet): Promise<void> {
   if (first !== null) {
     settings.model = first.name;
     showModel(first);
+  } else if (clipsAdded && shown !== undefined) {
+    showClips(shown);
   }
 
+  showFailures(failures);
+}
+
+/**
+ * Adds the clips of `files` to the shown model, which must be skinned, and plays them.
+ */
+async function addClipFiles(files: FileSet): Promise<void> {
+  const model = models.get(settings.model);
+
+  if (model === undefined || files.models.length === 0) return;
+
+  const failures: string[] = [];
+  let added = false;
+
+  transport.setAddClipsDisabled(true);
+
+  for (const source of files.models) {
+    const onError = (error: unknown): void => {
+      failures.push(`${source.path}: ${getErrorMessage(error)}`);
+    };
+    const opened = await loadWithStatus(`Adding the clips of ${source.file.name}…`, async () => readModelFile(source, files), onError);
+
+    if (opened !== null) added = tryAddClips(model, opened, onError) || added;
+  }
+
+  transport.setAddClipsDisabled(false);
+
+  if (added && model === models.get(settings.model)) showClips(model);
+
+  showFailures(failures);
+}
+
+function tryCreateModel(opened: OpenedFile, onError: (error: unknown) => void): Model | null {
+  try {
+    return createFileModel(opened);
+  } catch (error) {
+    onError(error);
+
+    return null;
+  }
+}
+
+function tryAddClips(model: Model, opened: OpenedFile, onError: (error: unknown) => void): boolean {
+  try {
+    return addFileClips(model, opened) > 0;
+  } catch (error) {
+    onError(error);
+
+    return false;
+  }
+}
+
+/**
+ * Shows the clips just added to `model`: the clip list, and the preview built again on the new bake.
+ */
+function showClips(model: Model): void {
+  transport.setModel(model);
+  buildKey = '';
+  update();
+}
+
+function showFailures(failures: string[]): void {
   if (failures.length === 0) return;
 
   showError(new Error(failures.length === 1 ? failures[0] : `${failures.length} files could not be opened. ${failures.join(' ')}`));
@@ -328,7 +411,7 @@ function clearPreview(): void {
   requestRender();
 }
 
-async function loadWithStatus(text: string, load: () => Promise<Model>, onError: (error: unknown) => void = showError): Promise<Model | null> {
+async function loadWithStatus<T>(text: string, load: () => Promise<T>, onError: (error: unknown) => void = showError): Promise<T | null> {
   toolbar.setModelsDisabled(true);
   status.textContent = text;
   status.hidden = false;
@@ -519,7 +602,7 @@ function createSnapshot(model: Model): Snapshot {
 function getLOD(model: Model, modelSettings: ModelSettings): GeometryLOD {
   const levels = modelSettings.levels;
   const key = JSON.stringify([
-    model.id, modelSettings.vertices, modelSettings.errorAbsolute, modelSettings.protectNormalSeams, modelSettings.protectUvSeams,
+    model.id, modelSettings.vertices, modelSettings.errorAbsolute, modelSettings.protectNormalSeams, modelSettings.protectUvSeams, modelSettings.attributeWeights,
     levels.map((level) => ({ ...level, screenSize: 0, distance: 0, hysteresis: 0 }))
   ]);
 
@@ -537,7 +620,7 @@ function getLOD(model: Model, modelSettings: ModelSettings): GeometryLOD {
 
 function buildPreview(current: Snapshot): void {
   const levels = getLevels(settings);
-  const key = JSON.stringify([current.thresholds, current.used, levels.map((level) => level.hysteresis), settings.instances, settings.spread, settings.environment, settings.layout, settings.transitionView, settings.fov, settings.shading, view.forcedLevel]);
+  const key = JSON.stringify([current.thresholds, current.used, levels.map((level) => level.hysteresis), getModelSettings(settings).rotation, settings.instances, settings.spread, settings.environment, settings.layout, settings.transitionView, settings.fov, settings.shading, view.forcedLevel]);
   const geometries = current.lod.levels.map((level) => level.geometry);
   const isSameGeometries = geometries.length === builtGeometries.length && geometries.every((geometry, i) => geometry === builtGeometries[i]);
 
@@ -788,6 +871,88 @@ async function measureBuildTime(): Promise<void> {
   }
 
   levelsPanel.setBuildTime(formatTime(total), false, times);
+}
+
+/**
+ * Runs a popping measure or Auto-tune with the popping buttons disabled and the progress over the viewport.
+ */
+async function runPoppingTask(task: (model: Model) => Promise<void>): Promise<void> {
+  const model = models.get(settings.model);
+
+  if (model === undefined || snapshot === null) return;
+
+  inspector.setPoppingBusy(true);
+  status.hidden = false;
+
+  try {
+    await task(model);
+  } catch (error) {
+    showError(error);
+  } finally {
+    status.hidden = true;
+    inspector.setPoppingBusy(false);
+  }
+}
+
+async function showProgress(text: string): Promise<void> {
+  status.textContent = text;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function getPoppingContext(model: Model): { model: Model; meter: PoppingMeter; environment: Texture | null; fov: number; viewportHeight: number; clip: number } {
+  const usesEnvironment = settings.environment && settings.shading === 'material';
+
+  return { model, meter: poppingMeter, environment: usesEnvironment ? environment : null, fov: settings.fov, viewportHeight, clip: view.clip };
+}
+
+/**
+ * Measures the popping of the switches shown now and lists it in the inspector.
+ */
+async function measureCurrentPopping(model: Model): Promise<void> {
+  const current = snapshot!;
+  const transitions = getPoppingTransitions(current.lod, current.thresholds, current.used, viewportHeight);
+
+  await showProgress('Measuring the popping…');
+
+  const popping = measurePopping(getPoppingContext(model), current.lod, transitions);
+  const budget = getModelSettings(settings).maxPopping;
+  const lines = transitions.map((transition, i) => `L${transition.from} → L${transition.to} · ${Math.round(transition.size)} px · ${formatPixels(popping[i])}${popping[i] > budget ? ' over budget' : ''}`);
+
+  inspector.setPoppingReport(model, lines.length > 0 ? lines : ['No switch while the model fits in the viewport.']);
+}
+
+/**
+ * Replaces the levels and the simplification settings of the shown model with the ones Auto-tune finds, as one change that undo reverts.
+ */
+async function autoTune(model: Model): Promise<void> {
+  const modelSettings = getModelSettings(settings);
+  const result = await tuneLevels({ ...getPoppingContext(model), modelSettings, onProgress: showProgress });
+
+  if (models.get(settings.model) !== model) return;
+
+  Object.assign(modelSettings, result.settings);
+  inspector.render(model);
+  update();
+  inspector.setPoppingReport(model, getTuneReport(result));
+}
+
+function getTuneReport(result: TuneResult): string[] {
+  const saved = result.startCost > 0 ? 1 - result.cost / result.startCost : 0;
+  const worst = Math.max(0, ...result.popping);
+  const lines = [
+    result.isOverBudget ? `Over budget: the worst switch pops ${formatPixels(worst)} even at the smallest Max error.` : `Worst switch ${formatPixels(worst)} · Max error ${result.settings.pixelError} px`,
+    `${result.cost.toFixed(0)} tri per instance in a crowd, ${saved >= 0 ? '−' : '+'}${formatPercent(Math.abs(saved))} against the levels before`
+  ];
+
+  if (result.isStart) lines.push('No candidate drew fewer triangles: the levels before are kept, with the best Max error.');
+  else if (result.changes.length === 0) lines.push('Default levels for the current settings.');
+  else lines.push(`Default levels with ${result.changes.join(', ')}.`);
+
+  return lines;
+}
+
+function formatPixels(value: number): string {
+  return `${value.toFixed(2)} px`;
 }
 
 function undo(): void {

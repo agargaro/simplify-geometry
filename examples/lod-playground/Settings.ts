@@ -33,8 +33,14 @@ export interface ModelSettings {
   errorAbsolute: boolean;
   protectNormalSeams: boolean;
   protectUvSeams: boolean;
+  /** meshoptimizer weight of each attribute that the simplification preserves besides the position: attributes without a weight are ignored. */
+  attributeWeights: Record<string, number>;
   thresholdMode: ThresholdMode;
   pixelError: number;
+  /** Largest popping of a switch, in pixels, that Auto-tune accepts. */
+  maxPopping: number;
+  /** Turn of the model around the vertical axis in the preview, in degrees. The levels and the code ignore it. */
+  rotation: number;
 }
 
 /**
@@ -67,6 +73,12 @@ export const instanceSpacing = 2.2;
 export const instancesRange: [number, number] = [50, 5000];
 export const spreadRange: [number, number] = [1.2, 8];
 export const fovRange: [number, number] = [20, 90];
+export const rotationRange: [number, number] = [0, 360];
+export const pixelErrorRange: [number, number] = [0.1, 16];
+export const maxPoppingRange: [number, number] = [0.1, 8];
+export const attributeWeightRange: [number, number] = [0, 10];
+/** Attributes that cannot be weighted: the position is always preserved, and joint indices are labels, not values to interpolate. */
+export const unweightedAttributes = ['position', 'skinIndex'];
 
 /** Errors of the placeholder levels, and the smallest errors tried by the levels computed from the geometry. */
 export const defaultErrors = [0.002, 0.005, 0.01, 0.02, 0.05];
@@ -99,8 +111,11 @@ export function createModelSettings(): ModelSettings {
     errorAbsolute: false,
     protectNormalSeams: false,
     protectUvSeams: false,
+    attributeWeights: {},
     thresholdMode: 'pixelError',
-    pixelError: 0.8
+    pixelError: 0.8,
+    maxPopping: 1,
+    rotation: 0
   };
 }
 
